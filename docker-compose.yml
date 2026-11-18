@@ -1,0 +1,13 @@
+services:
+  percollate:
+    build: .
+    image: percollate-web:latest
+    container_name: percollate
+    ports:
+      - "8085:8080"
+    volumes:
+      - percollate-out:/var/lib/percollate
+    restart: unless-stopped
+
+volumes:
+  percollate-out:
