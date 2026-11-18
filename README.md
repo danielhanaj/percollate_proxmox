@@ -27,10 +27,16 @@ This build also adds three worker-level improvements:
 - **Medium friend links** — URLs containing a Medium `?sk=` share key are
   fetched through Medium's article API, so non-members get the full story
   instead of the paywalled preview.
-- **Kindle-friendly EPUB images** — the **Optimized for Kindle** checkbox (on
-  by default) shrinks raster images to fit a Paperwhite screen, converts them
-  to grayscale, and re-encodes them as JPEG, which cuts EPUB size dramatically
-  for e-ink reading.
+- **Kindle-friendly EPUB images** — every EPUB is normalized for strict
+  e-reader engines (KOReader/crengine): image formats are sniffed from bytes
+  and corrected, `<picture>`/srcset blocks become plain `<img>` tags, broken
+  downloads are dropped, and the OPF manifest is regenerated from the actual
+  archive contents. The **Optimized for Kindle** checkbox (on by default)
+  additionally shrinks images to fit a Paperwhite screen, grayscales them,
+  and re-encodes everything as baseline JPEG.
+- **Robust image fetching** — CDNs that block plain HTTP clients (e.g.
+  Cloudflare-fronted `miro.medium.com`) get browser headers, and blocked image
+  downloads are retried through the installed Chromium.
 
 ## Usage
 
@@ -46,6 +52,25 @@ To update later: open the container's console in the Proxmox GUI and run the
 same `bash -c "$(wget -qLO - ...)"` command with the **newest** `percollate.sh`
 — it shows the **Update** menu, which refreshes the embedded web-ui files,
 re-reads the latest percollate release, runs `npm install`, and restarts.
+
+## Docker (local / non-Proxmox deployment)
+
+The same stack also ships as a Dockerfile for local machines or any container
+host — a single container is the whole deployment:
+
+```sh
+docker compose up -d --build          # then open http://localhost:8080
+```
+
+The build extracts the web-ui sources from `percollate.sh`, so both deployment
+styles share one source of truth. See **[DOCKER.md](DOCKER.md)** for the full
+build-process description, configuration variables, update procedure and
+troubleshooting.
+
+A standalone, Proxmox-free package with plain extracted sources lives in
+`docker-dist/` (regenerate it with `bash build-docker-dist.sh` after changing
+`percollate.sh`) — useful for handing the Docker deployment to someone who
+shouldn't need the installer script.
 
 ## How it works
 
@@ -80,8 +105,13 @@ instead of leaving the job id in the name:
   `/var/lib/percollate`
 
 For a multi-URL job without a user-supplied title, the first article's title is
-used and `-and-N-more` is appended. With `--individual`, each file uses its own
-article title.
+used and `-and-N-more` is appended (the EPUB's internal metadata title stays
+"Untitled" — that's what Calibre shows — since percollate has no bundle title).
+With `--individual`, each file uses its own article title. You can also set an
+explicit **File name** in the web UI (or `"filename"` in the API options) — for
+a multi-URL single-file job it sets both the disk name *and* the EPUB metadata
+title (unless an explicit **Title** is given, which always wins for metadata).
+File name is ignored for individual files, which keep their own titles.
 
 ## Medium friend links
 
@@ -111,20 +141,64 @@ friend key, and Medium returns the full body only while that key is valid.
 If the share key is expired or revoked, or the API cannot be reached, the
 worker logs the reason and falls back to percollate's normal direct fetch.
 
+## Robust image fetching
+
+percollate talks to image CDNs like a plain HTTP client, and some hosts don't
+like that: `miro.medium.com` and other Cloudflare-fronted servers answer its
+default `percollate/<version>` user agent and `Accept: */*` either with a WebP
+conversion stored under a `.jpeg` name or with an **HTML challenge page** that
+ends up inside the EPUB as a broken image.
+
+At install/update time the installer swaps percollate's single
+`import fetch from 'node-fetch'` line for `/opt/percollate/image-fetch.mjs`, a
+wrapper around `node-fetch` that:
+
+- sends a browser user agent (overriding percollate's default, which is what
+  gets blocked; `PERCOLLATE_USER_AGENT` env still wins);
+- sends a browser-style `Accept: image/avif,…` header for image URLs;
+- retries image URLs answered with `text/html` inside the installed Chromium,
+  whose TLS fingerprint passes CDN bot checks; bytes are magic-sniffed before
+  being accepted.
+
+Whatever still fails to decode as an image is dropped from the EPUB (with its
+referencing markup and manifest item) and reported in the job log.
+
 ## Kindle / e-ink image optimization
 
-The web UI has an **Optimized for Kindle** checkbox (enabled by default). When
-it is ticked for an `epub` job, the worker rewrites every raster image inside
-the finished EPUB: a shrink-only resize to 1200×1600 (a Kindle Paperwhite 11th
-gen screen is 1236×1648), transparency flattened onto white, 8-bit grayscale,
-and a baseline JPEG re-encode at quality 82. KOReader shows a tapped image in
-its own full-screen view, so anything above the screen resolution is wasted
-bytes. SVGs stay vector, and any image that would grow after re-encoding is
-left untouched.
+Every EPUB job runs a DOM-first normalization pass, so readers that take the
+package literally (KOReader's crengine in particular — Calibre forgives all of
+it, which hides these bugs) get valid output:
 
-Untick it to keep the original image bytes. The checkbox is disabled when the
-format is not EPUB, and API callers can pass `"kindle": false` in the options
-object to get the same behaviour.
+1. **Byte-sniffing** — each image is probed with `sharp`; the real format wins
+   over the file name (e.g. WebP bytes under `.jpeg`, percollate's extensionless
+   `.image` placeholders, SVGs that crengine cannot render at all). Mismatches
+   are re-encoded as baseline JPEG; valid JPEG/PNG/GIF files stay byte-identical.
+2. **Markup normalization** — `<picture>`/`<source srcset>` blocks (Medium
+   emits these) are rewritten as a plain `<img>` of the largest decodable
+   variant, because crengine does not evaluate srcset selection.
+3. **Garbage removal** — bytes that are not images at all (e.g. HTML block
+   pages) are dropped along with their referencing tags.
+4. **Pruning + manifest regen** — the srcset variants percollate downloads but
+   the article never uses are removed, and the OPF manifest's image `<item>`
+   entries are regenerated from the final archive contents, so the manifest can
+   never disagree with the zip.
+5. **Reader-friendly typography** — percollate's print stylesheet pins `html`
+   to an absolute `font-size: 12pt`, which blocks the reader's own font-size
+   control when embedded styles are enabled (the reason KOReader users disable
+   embedded styles per book). That declaration is rewritten to a relative
+   `100%`, so zoom works normally while all other book styling is kept.
+
+When **Optimized for Kindle** is ticked (default), the same pass additionally
+shrink-resizes images to 1200×1600 (a Kindle Paperwhite 11th gen screen is
+1236×1648; KOReader shows a tapped image full-screen, so anything larger is
+wasted bytes), flattens transparency onto white, converts to 8-bit grayscale,
+and re-encodes as baseline JPEG at quality 82 — but only if that wins size.
+
+Untick it to keep colour and the original resolution (only format correctness
+is enforced). The checkbox is disabled when the format is not EPUB, and API
+callers can pass `"kindle": false` in the options object to get the same
+behaviour. Rendering statistics appear in the job log
+(`EPUB: converted N image(s)…, dropped N undecodable, pruned N unused variant(s)`).
 
 Tune the limits in the systemd unit
 (`/etc/systemd/system/percollate.service`) and restart:
@@ -140,7 +214,8 @@ systemctl daemon-reload && systemctl restart percollate
 ```
 
 The feature relies on the `sharp` and `jszip` npm packages, which the installer
-adds to `package.json`. PDF, HTML, and Markdown output are not affected.
+adds to `package.json`, and on `jsdom` (already present as percollate's own
+dependency) for the markup pass. PDF, HTML, and Markdown output are not affected.
 
 ## Native stack
 
@@ -184,12 +259,21 @@ proxmox-lxc/
 ├── LICENSE               # MIT
 ├── README.md
 ├── build-percollate.sh   # dev-time: assembles percollate.sh from web-ui/
-└── percollate.sh         # the whole installer (host + install fragment +
-                          #   embedded web-ui sources) — the only file you run
+├── percollate.sh         # the whole installer (host + install fragment +
+│                         #   embedded web-ui sources) — the only file you run
+├── Dockerfile            # bare-metal container build: extracts the embedded
+│                         #   sources from percollate.sh (stage 1) and runs the
+│                         #   same Node-24 + Chromium stack (stage 2)
+├── docker-compose.yml    # convenience wrapper; one service is the whole stack
+├── build-docker-dist.sh  # regenerates docker-dist/ from percollate.sh
+├── docker-dist/          # standalone Docker package (plain sources, own
+│                         #   Dockerfile + compose) — regenerated, never edited
+└── DOCKER.md             # Docker deployment & build-process documentation
 ```
 
 The runtime only needs `percollate.sh`; `build-percollate.sh` and `web-ui/` are
-development-time files used to regenerate it.
+development-time files used to regenerate it. The Docker build pulls the same
+embedded sources out of `percollate.sh`, so LXC and container can never drift.
 
 ## Notes
 
