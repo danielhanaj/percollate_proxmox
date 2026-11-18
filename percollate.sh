@@ -158,8 +158,9 @@ function validUrl(raw) {
 function sanitizeOptions(o) {
 	const opt = { ...(o || {}) };
 	const names = new Set([
-		'title', 'author', 'individual', 'inline', 'kindle', 'toc', 'toc-level',
-		'hyphenate', 'cover', 'css', 'wait', 'amp', 'unsafe', 'debug', 'sandbox'
+		'title', 'author', 'filename', 'individual', 'inline', 'kindle', 'toc',
+		'toc-level', 'hyphenate', 'cover', 'css', 'wait', 'amp', 'unsafe',
+		'debug', 'sandbox'
 	]);
 	for (const k of Object.keys(opt)) {
 		if (!names.has(k)) delete opt[k];
@@ -261,17 +262,24 @@ function run(job) {
 			clearTimeout(timer);
 			job.finishedAt = Date.now();
 			if (result?.ok === true) {
-				// The worker renames the generated file after the article title
-				// (spaces become "-"); honour the name it reports.
-				const filename = path.basename(result.filename || outPath);
-				const stat = await fsp
-					.stat(path.join(OUTPUT_DIR, filename))
-					.catch(() => null);
-				job.output = {
-					filename,
-					bytes: stat?.size || 0,
-					url: `/api/jobs/${job.id}/download`
-				};
+				// The worker reports one or more final file names (individual
+				// mode produces one file per URL, renamed after article titles).
+				const names =
+					Array.isArray(result.filenames) && result.filenames.length
+						? result.filenames.map(n => path.basename(String(n)))
+						: [path.basename(result.filename || outPath)];
+				const files = [];
+				for (const n of names) {
+					const stat = await fsp
+						.stat(path.join(OUTPUT_DIR, n))
+						.catch(() => null);
+					files.push({
+						filename: n,
+						bytes: stat?.size || 0,
+						url: `/api/jobs/${job.id}/download/${encodeURIComponent(n)}`
+					});
+				}
+				job.output = { ...files[0], files };
 				job.state = 'done';
 				pushLog(job, 'Done.');
 			} else {
@@ -327,7 +335,13 @@ function handleStatic(req, res, pathname) {
 		stat => {
 			if (!stat.isFile()) return sendJSON(res, 404, { error: 'Not found' });
 			const type = MIME[path.extname(filePath)] || 'application/octet-stream';
-			res.writeHead(200, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff' });
+			res.writeHead(200, {
+				'Content-Type': type,
+				'X-Content-Type-Options': 'nosniff',
+				// No cache validators: no-store keeps the UI in sync after
+				// container updates (heuristic caching hid new UI elements).
+				'Cache-Control': 'no-store'
+			});
 			serveFile(res, filePath);
 		},
 		() => sendJSON(res, 404, { error: 'Not found' })
@@ -398,7 +412,7 @@ async function route(req, res) {
 			return sendJSON(res, 200, { job: jobJSON(job) });
 		}
 
-		const d = pathname.match(/^\/api\/jobs\/([0-9a-f]{12})\/download$/);
+		const d = pathname.match(/^\/api\/jobs\/([0-9a-f]{12})\/download(?:\/(.+))?$/);
 		if (d && req.method === 'GET') {
 			const job = jobs.get(d[1]);
 			if (!job) {
@@ -407,13 +421,22 @@ async function route(req, res) {
 			if (job.state !== 'done' || !job.output) {
 				return sendJSON(res, 409, { state: job.state, error: 'File not ready yet' });
 			}
-			const filePath = path.join(OUTPUT_DIR, job.output.filename);
+			let fname = path.basename(job.output.filename);
+			if (d[2]) {
+				// Multi-file (individual) jobs: the name must be one the job produced.
+				const available = (job.output.files || []).map(f => f.filename);
+				fname = path.basename(d[2]);
+				if (!available.includes(fname)) {
+					return sendJSON(res, 404, { error: 'No such output file' });
+				}
+			}
+			const filePath = path.join(OUTPUT_DIR, fname);
 			const stat = await fsp.stat(filePath).catch(() => null);
 			if (!stat) return sendJSON(res, 410, { error: 'Output file expired or missing' });
 			res.writeHead(200, {
 				'Content-Type': 'application/octet-stream',
 				'Content-Length': stat.size,
-				'Content-Disposition': `attachment; filename="${job.output.filename}"`,
+				'Content-Disposition': `attachment; filename="${fname}"`,
 				'Cache-Control': 'no-store'
 			});
 			serveFile(res, filePath);
@@ -444,9 +467,11 @@ setInterval(() => {
 	for (const job of jobs.values()) {
 		if (job.state !== 'done' && job.state !== 'error') continue;
 		if (now - job.finishedAt > CLEANUP_TTL_MINUTES * 60_000) {
-			const filePath = job.output ? path.join(OUTPUT_DIR, job.output.filename) : null;
+			const files = job.output?.files || (job.output ? [job.output] : []);
 			jobs.delete(job.id);
-			if (filePath) fsp.unlink(filePath).catch(() => {});
+			for (const f of files) {
+				fsp.unlink(path.join(OUTPUT_DIR, f.filename)).catch(() => {});
+			}
 		}
 	}
 }, 5 * 60_000).unref();
@@ -870,21 +895,37 @@ async function removeDirs(dirs) {
 }
 
 /*
- * E-ink / Kindle image optimization for EPUB output.
+ * EPUB image post-processing.
  *
- * percollate embeds images at their original size and in their original
- * colour, which is the main reason EPUBs get huge. Kindle Paperwhite (11th
- * gen) is 1236x1648 px; KOReader shows a tapped image in its own full-screen
- * view, so anything above that resolution is wasted. We shrink (never upscale),
- * drop colour, and re-encode as baseline grayscale JPEG, then repack the EPUB.
- * Images that would grow are left untouched; SVGs stay vectors.
+ * Why this exists: ebook readers like KOReader/crengine take an EPUB
+ * literally — every image must exist, be declared with its real MIME type,
+ * and be referenced with plain markup. percollate breaks all three when a
+ * site serves WebP bytes under .jpeg URLs, HTML block pages stored as
+ * "images", or Medium-style <picture srcset> blocks (crengine cannot
+ * evaluate srcset selection). Calibre forgives all of that, which makes
+ * these bugs invisible anywhere but the e-reader.
+ *
+ * The EPUB is therefore rebuilt DOM-first (no regex markup surgery):
+ *   1. Every image entry is sniffed with sharp — bytes, not file names.
+ *   2. XHTML is parsed with jsdom: <picture> blocks become a plain <img>
+ *      using the last usable variant (Medium puts WebP first, the JPEG
+ *      fallback last); <img> tags referencing missing/undecodable files
+ *      are removed.
+ *   3. Referenced images whose real format mismatches their name/type
+ *      (WebP-as-.jpeg, ".image" placeholders, SVG in crengine) are
+ *      re-encoded as baseline JPEG. Kindle mode additionally resizes
+ *      (never upscale) and grayscales for e-ink.
+ *   4. Unreferenced download variants are pruned, and the OPF manifest's
+ *      image items are REGENERATED from the final archive contents, so the
+ *      manifest can never disagree with the zip again.
  *
  * Tune with EPUB_IMAGE_MAX_WIDTH / EPUB_IMAGE_MAX_HEIGHT / EPUB_IMAGE_QUALITY.
  */
 const IMAGE_MAX_WIDTH = positiveInt(process.env.EPUB_IMAGE_MAX_WIDTH, 1200);
 const IMAGE_MAX_HEIGHT = positiveInt(process.env.EPUB_IMAGE_MAX_HEIGHT, 1600);
 const IMAGE_QUALITY = clamp(positiveInt(process.env.EPUB_IMAGE_QUALITY, 82), 1, 100);
-const RASTER_IMAGE_RE = /\.(?:jpe?g|png|gif|webp|bmp|tiff?|avif)$/i;
+const IMAGE_FILE_RE = /\.(?:jpe?g|png|gif|webp|bmp|tiff?|avif|svg|image)$/i;
+const XHTML_FILE_RE = /\.(?:xhtml|html)$/i;
 
 function positiveInt(value, fallback) {
 	const n = Number.parseInt(value, 10);
@@ -895,17 +936,72 @@ function clamp(n, min, max) {
 	return Math.min(max, Math.max(min, n));
 }
 
-function escapeRegExp(value) {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const MIME_BY_EXT = {
+	jpg: 'image/jpeg',
+	jpeg: 'image/jpeg',
+	png: 'image/png',
+	gif: 'image/gif',
+	webp: 'image/webp',
+	svg: 'image/svg+xml'
+};
+
+/* Extension -> sharp metadata format name, for mismatch detection. */
+const FORMAT_BY_EXT = {
+	jpg: 'jpeg',
+	jpeg: 'jpeg',
+	png: 'png',
+	gif: 'gif',
+	webp: 'webp',
+	avif: 'avif',
+	svg: 'svg',
+	tif: 'tiff',
+	tiff: 'tiff'
+	// ".image" placeholders intentionally absent: format unknown by name
+};
+
+/*
+ * percollate's print stylesheet pins `html` to an absolute pt/px font size.
+ * KOReader/crengine honors embedded styles, so the reader's own font-size
+ * control then barely works — text stays tiny unless the user disables
+ * embedded styles per book. Replace that one declaration with relative 100%
+ * so reader zoom applies while all other book styling is preserved.
+ */
+function relaxFixedFontSize(text) {
+	return text.replace(
+		/\b(html\s*\{[^}]*?)font-size:\s*[\d.]+(?:pt|px)\s*;/,
+		'$1font-size: 100%;'
+	);
 }
 
-async function optimizeEpub(file) {
-	let sharp, JSZip;
+/* Re-encode image bytes as baseline JPEG; flattens alpha channels. */
+async function encodeJpeg(sharp, buffer, format, kindle) {
+	const pipeline = sharp(buffer, format === 'svg' ? { density: 300 } : undefined)
+		.rotate()
+		.flatten({ background: '#ffffff' });
+	if (kindle) {
+		pipeline
+			.resize({
+				width: IMAGE_MAX_WIDTH,
+				height: IMAGE_MAX_HEIGHT,
+				fit: 'inside',
+				withoutEnlargement: true
+			})
+			.greyscale()
+			.toColourspace('b-w');
+	}
+	return pipeline
+		.jpeg({ quality: kindle ? IMAGE_QUALITY : 92, progressive: false })
+		.toBuffer();
+}
+
+async function optimizeEpub(file, kindle) {
+	let sharp, JSZip, JSDOM;
 	try {
 		({ default: sharp } = await import('sharp'));
 		({ default: JSZip } = await import('jszip'));
+		({ JSDOM } = await import('jsdom'));
 	} catch (err) {
-		process.stderr.write(`Image optimization skipped (${err.message})\n`);
+		process.stderr.write(`Image processing skipped (${err.message})\n`);
 		return;
 	}
 
@@ -913,57 +1009,217 @@ async function optimizeEpub(file) {
 	try {
 		zip = await JSZip.loadAsync(await fs.promises.readFile(file));
 	} catch (err) {
-		process.stderr.write(`Image optimization skipped (${err.message})\n`);
+		process.stderr.write(`Image processing skipped (${err.message})\n`);
 		return;
 	}
 
 	const names = Object.keys(zip.files);
-	const replacements = new Map();
-	let converted = 0;
+	const isImageEntry = name => !zip.files[name].dir && IMAGE_FILE_RE.test(name);
 
+	// 1. Sniff every image: bytes first, never file names.
+	const sniffed = new Map(); // name -> null | { format, buffer }
 	for (const name of names) {
-		const entry = zip.files[name];
-		if (entry.dir || !RASTER_IMAGE_RE.test(name)) continue;
-		const source = await entry.async('nodebuffer');
+		if (!isImageEntry(name)) continue;
+		const buffer = await zip.files[name].async('nodebuffer');
+		let format = null;
 		try {
-			const output = await sharp(source)
-				.rotate()
-				.resize({
-					width: IMAGE_MAX_WIDTH,
-					height: IMAGE_MAX_HEIGHT,
-					fit: 'inside',
-					withoutEnlargement: true
-				})
-				.flatten({ background: '#ffffff' })
-				.greyscale()
-				.toColourspace('b-w')
-				.jpeg({ quality: IMAGE_QUALITY, mozjpeg: true })
-				.toBuffer();
-			if (output.length >= source.length) continue;
-			replacements.set(name, {
-				name: name.replace(RASTER_IMAGE_RE, '.jpg'),
-				data: output
-			});
-			converted += 1;
+			format = (await sharp(buffer).metadata()).format;
 		} catch {
-			// Corrupt or unsupported image: keep what percollate fetched.
+			/* not an image at all: HTML block page, corrupt data, … */
+		}
+		sniffed.set(name, format ? { format, buffer } : null);
+	}
+
+	// 2. Normalize markup and find which images are actually referenced.
+	const docs = new Map(); // xhtml name -> parsed JSDOM
+	const referenced = new Set();
+	let picturesFixed = 0;
+	let refsRemoved = 0;
+	for (const name of names) {
+		if (zip.files[name].dir || !XHTML_FILE_RE.test(name)) continue;
+		const dom = new JSDOM(
+			(await zip.files[name].async('nodebuffer')).toString('utf8')
+		);
+		const doc = dom.window.document;
+		const basedir = path.posix.dirname(name);
+		const localState = v => {
+			if (/^[a-z][a-z0-9+.-]*:/i.test(v) || v.startsWith('#')) return null; // external/anchor
+			const target = path.posix.normalize(path.posix.join(basedir, v));
+			if (!sniffed.has(target)) return { target, ok: false };
+			return { target, ok: sniffed.get(target) !== null };
+		};
+
+		for (const picture of [...doc.querySelectorAll('picture')]) {
+			const candidates = [];
+			for (const el of picture.querySelectorAll(
+				'source[srcset], img[srcset], img[src]'
+			)) {
+				const raw = el.getAttribute('srcset') || el.getAttribute('src');
+				const entries = raw
+					.split(',')
+					.map(s => s.trim().split(/\s+/)[0])
+					.filter(Boolean);
+				if (entries.length) candidates.push(entries[entries.length - 1]);
+			}
+			let chosen = null;
+			for (let i = candidates.length - 1; i >= 0 && !chosen; i--) {
+				const state = localState(candidates[i]);
+				if (state && state.ok) chosen = candidates[i];
+			}
+			if (chosen) {
+				const img = doc.createElement('img');
+				img.setAttribute('src', chosen);
+				img.setAttribute('alt', '');
+				picture.replaceWith(img);
+			} else {
+				picture.remove();
+				refsRemoved++;
+			}
+			picturesFixed++;
+		}
+
+		for (const img of [...doc.querySelectorAll('img')]) {
+			img.removeAttribute('srcset'); // src is authoritative after normalization
+			const src = img.getAttribute('src');
+			if (!src) {
+				img.remove();
+				refsRemoved++;
+				continue;
+			}
+			const state = localState(src);
+			if (!state) continue; // external image URL: leave alone
+			if (!state.ok) {
+				img.remove();
+				refsRemoved++;
+				continue;
+			}
+			referenced.add(state.target);
+		}
+		docs.set(name, dom);
+	}
+
+	// 3. Convert referenced images whose bytes mismatch their name/type;
+	//    in Kindle mode also resize+grayscale (only when it wins size).
+	const rewrites = new Map(); // old zip name -> new zip name
+	const convertedData = new Map(); // new zip name -> bytes
+	let converted = 0;
+	for (const name of referenced) {
+		const info = sniffed.get(name);
+		if (!info) continue;
+		const { format, buffer } = info;
+		const ext = name.split('.').pop().toLowerCase();
+		const declaredFormat = FORMAT_BY_EXT[ext] || null;
+		const mismatch = declaredFormat !== format;
+		if (!kindle && !mismatch) continue;
+		const output = await encodeJpeg(sharp, buffer, format, kindle);
+		if (kindle && !mismatch && output.length >= buffer.length) continue;
+		const newName = name.replace(IMAGE_FILE_RE, '.jpg');
+		convertedData.set(newName, output);
+		rewrites.set(name, newName);
+		converted++;
+	}
+
+	// Apply renames to the markup.
+	for (const [name, dom] of docs) {
+		const basedir = path.posix.dirname(name);
+		for (const img of dom.window.document.querySelectorAll('img[src]')) {
+			const src = img.getAttribute('src');
+			if (/^[a-z][a-z0-9+.-]*:/i.test(src)) continue;
+			const target = path.posix.normalize(path.posix.join(basedir, src));
+			const renamed = rewrites.get(target);
+			if (!renamed) continue;
+			const oldBase = path.posix.basename(target);
+			if (!src.endsWith(oldBase)) continue;
+			img.setAttribute(
+				'src',
+				src.slice(0, src.length - oldBase.length) + path.posix.basename(renamed)
+			);
 		}
 	}
 
-	if (!converted) return;
-
-	/*
-	 * When a file changes extension the XHTML <img src> and the OPF manifest
-	 * entry must follow, otherwise readers lose the image (or get a MIME
-	 * mismatch). Build a basename map and rewrite both.
-	 */
-	const renames = new Map();
-	for (const [oldName, replacement] of replacements) {
-		const oldBase = path.posix.basename(oldName);
-		const newBase = path.posix.basename(replacement.name);
-		if (oldBase !== newBase) renames.set(oldBase, newBase);
+	// 4. Classify image entries; regenerate manifest items from the zip.
+	const dropped = new Set(); // undecodable originals
+	const pruned = new Set(); // downloaded but unreferenced variants
+	const finalImages = []; // zip names of kept images (post-rename)
+	for (const name of names) {
+		if (!isImageEntry(name)) continue;
+		if (path.posix.basename(name) === 'cover.png') {
+			finalImages.push(name);
+			continue;
+		}
+		if (sniffed.get(name) === null) dropped.add(name);
+		else if (!referenced.has(name)) pruned.add(name);
+		else finalImages.push(rewrites.get(name) || name);
 	}
 
+	const opfTexts = new Map(); // opf name -> regenerated text
+	for (const name of names) {
+		if (zip.files[name].dir || !/\.opf$/i.test(name)) continue;
+		const dom = new JSDOM(await zip.files[name].async('string'), {
+			contentType: 'text/xml'
+		});
+		const manifest = dom.window.document.querySelector('manifest');
+		if (!manifest) continue;
+		// percollate image items carry rr-* hrefs; drop them all…
+		for (const item of [...manifest.querySelectorAll('item')]) {
+			const href = item.getAttribute('href') || '';
+			const base = href.split('/').pop();
+			if (/^rr-/i.test(base) && IMAGE_FILE_RE.test(base)) item.remove();
+		}
+		// …and rebuild from the final archive contents (manifest = ground truth).
+		for (const finalName of finalImages) {
+			const base = path.posix.basename(finalName);
+			if (!/^rr-/i.test(base)) continue;
+			const ext = base.split('.').pop().toLowerCase();
+			const item = dom.window.document.createElement('item');
+			item.setAttribute('id', base.replace(/[^a-z0-9]/gi, ''));
+			item.setAttribute('href', base);
+			item.setAttribute('media-type', MIME_BY_EXT[ext] || 'image/jpeg');
+			manifest.appendChild(item);
+		}
+		opfTexts.set(
+			name,
+			'<?xml version="1.0" encoding="UTF-8"?>\n' + dom.serialize()
+		);
+	}
+
+	// Relax percollate's absolute pt/px root font size so reader zoom works.
+	const cssTexts = new Map();
+	let cssRelaxed = false;
+	for (const name of names) {
+		if (zip.files[name].dir || !/\.css$/i.test(name)) continue;
+		const text = (await zip.files[name].async('nodebuffer')).toString('utf8');
+		const relaxed = relaxFixedFontSize(text);
+		if (relaxed !== text) {
+			cssTexts.set(name, relaxed);
+			cssRelaxed = true;
+		}
+	}
+
+	const changed =
+		cssRelaxed ||
+		converted > 0 ||
+		picturesFixed > 0 ||
+		refsRemoved > 0 ||
+		dropped.size > 0 ||
+		pruned.size > 0;
+	const parts = [];
+	if (converted)
+		parts.push(
+			`converted ${converted} image(s)` +
+				(kindle
+					? ` for e-ink (max ${IMAGE_MAX_WIDTH}x${IMAGE_MAX_HEIGHT}, q${IMAGE_QUALITY})`
+					: ' (normalized formats)')
+		);
+	if (picturesFixed) parts.push(`normalized ${picturesFixed} picture block(s)`);
+	if (cssRelaxed) parts.push('made font sizing relative');
+	if (refsRemoved) parts.push(`removed ${refsRemoved} broken reference(s)`);
+	if (dropped.size) parts.push(`dropped ${dropped.size} undecodable image(s)`);
+	if (pruned.size) parts.push(`pruned ${pruned.size} unused variant(s)`);
+	process.stderr.write(`EPUB: ${parts.join(', ') || 'nothing to fix'}\n`);
+	if (!changed) return;
+
+	// Repack.
 	const out = new JSZip();
 	const mimetype = zip.files.mimetype
 		? await zip.files.mimetype.async('string')
@@ -971,6 +1227,11 @@ async function optimizeEpub(file) {
 	// EPUB requires `mimetype` first and uncompressed.
 	out.file('mimetype', mimetype, { compression: 'STORE' });
 
+	const renamedSources = new Set(rewrites.keys());
+	const packOpts = stored =>
+		stored
+			? { compression: 'STORE' }
+			: { compression: 'DEFLATE', compressionOptions: { level: 9 } };
 	for (const name of names) {
 		const entry = zip.files[name];
 		if (name === 'mimetype') continue;
@@ -978,44 +1239,29 @@ async function optimizeEpub(file) {
 			out.folder(name);
 			continue;
 		}
-
-		const replacement = replacements.get(name);
-		let data = replacement ? replacement.data : await entry.async('nodebuffer');
-		const target = replacement ? replacement.name : name;
-
-		if (/\.(?:xhtml|html|opf|ncx)$/i.test(target)) {
-			let text = data.toString('utf8');
-			for (const [oldBase, newBase] of renames) {
-				const escaped = escapeRegExp(oldBase);
-				// Manifest entries carry href + media-type on the same <item>.
-				text = text.replace(
-					new RegExp(`href="${escaped}"([^>]*?)media-type="[^"]*"`, 'g'),
-					`href="${newBase}"$1media-type="image/jpeg"`
-				);
-				// Remaining references (XHTML <img src>, …).
-				text = text.split(oldBase).join(newBase);
-			}
-			data = Buffer.from(text, 'utf8');
+		if (dropped.has(name) || pruned.has(name) || renamedSources.has(name)) continue;
+		if (docs.has(name)) {
+			out.file(name, docs.get(name).serialize(), packOpts(false));
+			continue;
 		}
-
-		// Images are already compressed; storing them saves CPU without size cost.
-		const stored = /\.(?:jpe?g|png|gif|webp|avif)$/i.test(target);
-		out.file(target, data, {
-			compression: stored ? 'STORE' : 'DEFLATE',
-			compressionOptions: { level: 9 }
-		});
+		if (opfTexts.has(name)) {
+			out.file(name, opfTexts.get(name), packOpts(false));
+			continue;
+		}
+		if (cssTexts.has(name)) {
+			out.file(name, cssTexts.get(name), packOpts(false));
+			continue;
+		}
+		out.file(name, await entry.async('nodebuffer'), packOpts(IMAGE_FILE_RE.test(name)));
+	}
+	for (const [name, data] of convertedData) {
+		out.file(name, data, packOpts(true));
 	}
 
-	await fs.promises.writeFile(
-		file,
-		await out.generateAsync({ type: 'nodebuffer' })
-	);
-	process.stderr.write(
-		`Optimized ${converted} image(s) for e-ink (max ${IMAGE_MAX_WIDTH}x${IMAGE_MAX_HEIGHT}, q${IMAGE_QUALITY})\n`
-	);
+	await fs.promises.writeFile(file, await out.generateAsync({ type: 'nodebuffer' }));
 }
 
-async function optimizeEpubOutputs(job) {
+async function optimizeEpubOutputs(job, kindle) {
 	const ext = path.extname(job.options.output);
 	const dir = path.dirname(job.options.output);
 	const base = path.basename(job.options.output, ext);
@@ -1031,10 +1277,10 @@ async function optimizeEpubOutputs(job) {
 	}
 	for (const file of files) {
 		try {
-			await optimizeEpub(file);
+			await optimizeEpub(file, kindle);
 		} catch (err) {
 			process.stderr.write(
-				`Image optimization failed for ${path.basename(file)}: ${err.message}\n`
+				`Image processing failed for ${path.basename(file)}: ${err.message}\n`
 			);
 		}
 	}
@@ -1078,7 +1324,7 @@ function renameOutput(job, result) {
 	const dir = path.dirname(job.options.output);
 	const jobBase = path.basename(job.options.output, ext);
 	const items = result?.items || [];
-	let filename = path.basename(job.options.output);
+	const fallback = [path.basename(job.options.output)];
 
 	if (job.options.individual) {
 		const prefix = `${jobBase}-`;
@@ -1091,23 +1337,23 @@ function renameOutput(job, result) {
 				fs.renameSync(path.join(dir, f), path.join(dir, target));
 				return target;
 			});
-		if (renamed.length) filename = renamed[0];
-		return filename;
+		return renamed.length ? renamed : fallback;
 	}
 
-	let base = slugifyTitle(job.options.title || items[0]?.title);
+	let base = slugifyTitle(job.options.filename || job.options.title || items[0]?.title);
 	if (!base) {
 		base = jobBase;
-	} else if (items.length > 1 && !job.options.title) {
+	} else if (items.length > 1 && !job.options.filename && !job.options.title) {
 		base += `-and-${items.length - 1}-more`;
 	}
 
 	const source = path.join(dir, path.basename(job.options.output));
 	if (fs.existsSync(source)) {
-		filename = uniqueName(dir, base, ext);
+		const filename = uniqueName(dir, base, ext);
 		fs.renameSync(source, path.join(dir, filename));
+		return [filename];
 	}
-	return filename;
+	return fallback;
 }
 
 process.stdin.setEncoding('utf8');
@@ -1143,16 +1389,32 @@ process.stdin.on('end', async () => {
 		}
 
 		const runOptions = { ...job.options };
+		// A custom file name doubles as the bundle title — otherwise multi-URL
+		// EPUBs get percollate's default "Untitled" in their metadata.
+		// (Single-URL jobs and --individual files keep their own article titles.)
+		if (
+			!runOptions.title &&
+			job.options.filename &&
+			job.urls.length > 1 &&
+			!job.options.individual
+		) {
+			runOptions.title = job.options.filename;
+		}
+		delete runOptions.filename; // our own key, not a percollate option
 		// percollate uses options.url[i] as the base URL when the input is a
 		// local file, so relative images/links still resolve to the article.
 		if (preferredUrls.some(Boolean)) runOptions.url = preferredUrls;
 
 		const result = await fn(urls, runOptions);
-		if (job.format === 'epub' && job.options.kindle !== false) await optimizeEpubOutputs(job);
-		const filename = renameOutput(job, result);
+		// EPUBs are always normalized (format mismatches, undecodable entries);
+		// the Kindle option additionally resizes and grayscales for e-ink.
+		if (job.format === 'epub') await optimizeEpubOutputs(job, job.options.kindle !== false);
+		const filenames = renameOutput(job, result);
 		await removeDirs(tempDirs);
-		process.stderr.write(`Saved as: ${filename}\n`);
-		process.stdout.write(`\n${JSON.stringify({ ok: true, filename })}\n`);
+		process.stderr.write(`Saved as: ${filenames.join(', ')}\n`);
+		process.stdout.write(
+			`\n${JSON.stringify({ ok: true, filename: filenames[0], filenames })}\n`
+		);
 		process.exit(0);
 	} catch (err) {
 		await removeDirs(tempDirs);
@@ -1162,6 +1424,109 @@ process.stdin.on('end', async () => {
 	}
 });
 PERCOLLATE_UI_BELOW
+cat >/opt/percollate/image-fetch.mjs <<'PERCOLLATE_UI_BELOW'
+/*
+ * fetch wrapper installed for percollate: _percollate_setup_package replaces
+ * percollate's `import fetch from 'node-fetch'` with this module (one line).
+ *
+ * Why: percollate talks to image CDNs like a plain HTTP client — its own
+ * "percollate/<version>" UA and Accept * / * get blocked or side-tracked by
+ * Cloudflare-fronted hosts (miro.medium.com & co.), which answer with WebP
+ * variants under ".jpeg" URLs or even HTML challenge pages stored as images.
+ *
+ * This wrapper:
+ *   - sends a browser User-Agent (percollate's default UA is replaced; an
+ *     explicit PERCOLLATE_USER_AGENT env override wins);
+ *   - adds a browser-style Accept header for image URLs;
+ *   - retries image URLs answered with text/html through Chromium, whose
+ *     TLS fingerprint and header set pass CDN bot checks.
+ * Whatever still fails to decode as an image is dropped by the EPUB builder.
+ */
+import fetch from 'node-fetch';
+import { Headers, Response } from 'node-fetch';
+
+const BROWSER_UA =
+	process.env.PERCOLLATE_USER_AGENT ||
+	'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36';
+const IMAGE_URL_RE = /\.(?:jpe?g|png|gif|webp|avif|bmp|tiff?|svg)(?:[?#].*)?$/i;
+const IMAGE_ACCEPT = 'image/avif,image/webp,image/png,image/svg+xml,image/*,*/*;q=0.8';
+
+/* First-bytes magic sniffing for image buffers. */
+function sniffImageMime(buf) {
+	const head = buf.toString('latin1', 0, 64);
+	if (head.startsWith('\xFF\xD8\xFF')) return 'image/jpeg';
+	if (head.startsWith('\x89PNG\r\n\x1A\n')) return 'image/png';
+	if (/^GIF8[79]a/.test(head)) return 'image/gif';
+	if (head.startsWith('RIFF') && head.slice(8, 12) === 'WEBP') return 'image/webp';
+	if (head.slice(4, 8) === 'ftyp') return 'image/avif'; // AVIF/HEIC family container
+	if (head.startsWith('BM')) return 'image/bmp';
+	if (/^(?:II\x2A\x00|MM\x00\x2A)/.test(head)) return 'image/tiff';
+	if (/^\s*(?:<\?xml[^>]*>\s*)?<svg/i.test(head)) return 'image/svg+xml';
+	return null;
+}
+
+let browser = null;
+async function browserInstance() {
+	if (!browser) {
+		const { default: puppeteer } = await import('puppeteer');
+		const args = ['--disable-dev-shm-usage'];
+		if (process.env.NO_SANDBOX === '1') {
+			args.push('--no-sandbox', '--disable-setuid-sandbox');
+		}
+		browser = await puppeteer.launch({
+			headless: true,
+			executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+			args
+		});
+		// workers exit right after a job; don't orphan Chromium
+		process.on('exit', () => browser && browser.process()?.kill());
+	}
+	return browser;
+}
+
+export default async function percollateFetch(input, init = {}) {
+	const url = typeof input === 'string' ? input : input.url;
+	const isImage = IMAGE_URL_RE.test(url || '');
+	const headers = new Headers(init.headers || undefined);
+	const ua = headers.get('user-agent') || '';
+	if (!ua || /^percollate\//i.test(ua)) headers.set('user-agent', BROWSER_UA);
+	if (isImage && !headers.has('accept')) headers.set('accept', IMAGE_ACCEPT);
+	const response = await fetch(url, { ...init, headers });
+	if (!isImage) return response;
+	const type = (response.headers.get('content-type') || '').toLowerCase();
+	if (type.startsWith('image/') || (response.ok && !type.startsWith('text/'))) {
+		return response;
+	}
+	// Blocked image fetch (e.g. Cloudflare challenge page): retry in Chromium.
+	process.stderr.write(
+		`Image fetch blocked (HTTP ${response.status}, ${type || 'no content-type'}), retrying in Chromium: ${url}\n`
+	);
+	try {
+		const page = await (await browserInstance()).newPage();
+		try {
+			const r = await page.goto(url, {
+				waitUntil: 'domcontentloaded',
+				timeout: 60_000
+			});
+			const body = r ? Buffer.from(await r.buffer()) : null;
+			const mime = body && sniffImageMime(body);
+			if (mime) {
+				process.stderr.write('Chromium retry succeeded\n');
+				return new Response(body, {
+					status: 200,
+					headers: { 'content-type': mime }
+				});
+			}
+		} finally {
+			await page.close();
+		}
+	} catch (err) {
+		process.stderr.write(`Chromium retry failed (${err.message}): ${url}\n`);
+	}
+	return response;
+}
+
+PERCOLLATE_UI_BELOW
 cat >/opt/percollate/public/index.html <<'PERCOLLATE_UI_BELOW'
 <!doctype html>
 <html lang="en">
@@ -1169,6 +1534,7 @@ cat >/opt/percollate/public/index.html <<'PERCOLLATE_UI_BELOW'
 	<meta charset="utf-8" />
 	<meta name="viewport" content="width=device-width, initial-scale=1" />
 	<title>percollate — web UI</title>
+	<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 	<link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -1201,6 +1567,10 @@ cat >/opt/percollate/public/index.html <<'PERCOLLATE_UI_BELOW'
 						<label class="lbl" for="author">Author <span class="hint">optional</span></label>
 						<input id="author" type="text" placeholder="Jane Doe" />
 					</div>
+					<div>
+						<label class="lbl" for="filename">File name <span class="hint">optional — multi-URL bundles also use it as the e-book title</span></label>
+						<input id="filename" type="text" placeholder="my-reading-list" />
+					</div>
 				</div>
 
 				<div class="checks">
@@ -1229,7 +1599,7 @@ cat >/opt/percollate/public/index.html <<'PERCOLLATE_UI_BELOW'
 				<span id="jobState" class="chip">queued</span>
 			</div>
 			<pre id="log" class="log"></pre>
-			<a id="download" class="btn hidden" href="#" download>Download file</a>
+			<div id="downloads" class="downloads hidden"></div>
 		</section>
 
 		<footer>
@@ -1245,7 +1615,7 @@ cat >/opt/percollate/public/app.js <<'PERCOLLATE_UI_BELOW'
 const $ = id => document.getElementById(id);
 const form = $('form');
 const jobBox = $('job');
-const download = $('download');
+const downloads = $('downloads');
 let pollTimer = null;
 
 const formatSelect = $('format');
@@ -1264,6 +1634,13 @@ function syncKindleOption() {
 
 formatSelect.addEventListener('change', syncKindleOption);
 syncKindleOption();
+
+/* A custom file name only applies to a single (merged) output file. */
+const individualInput = $('opt_individual');
+const filenameInput = $('filename');
+individualInput.addEventListener('change', () => {
+	filenameInput.disabled = individualInput.checked;
+});
 
 function setStatus(msg, isError = false) {
 	const el = $('status');
@@ -1322,13 +1699,21 @@ function renderJob(job) {
 	$('jobState').className = 'chip ' + job.state;
 	$('log').textContent = job.logs.slice(-200).join('\n');
 	if (job.state === 'done' && job.output) {
-		download.href = job.output.url;
-		download.textContent = `Download ${job.output.filename} (${fmtBytes(job.output.bytes)})`;
-		download.classList.remove('hidden');
+		downloads.innerHTML = '';
+		const files = job.output.files || [job.output];
+		for (const f of files) {
+			const a = document.createElement('a');
+			a.className = 'btn';
+			a.href = f.url;
+			a.download = f.filename;
+			a.textContent = `Download ${f.filename} (${fmtBytes(f.bytes)})`;
+			downloads.appendChild(a);
+		}
+		downloads.classList.remove('hidden');
 		setStatus(`Finished in ${fmtSec(job.finishedAt - job.startedAt)}`);
 		clearInterval(pollTimer);
 	} else if (job.state === 'error') {
-		download.classList.add('hidden');
+		downloads.classList.add('hidden');
 		setStatus(job.error || 'Conversion failed', true);
 		clearInterval(pollTimer);
 	}
@@ -1370,6 +1755,7 @@ form.addEventListener('submit', async ev => {
 	const options = {
 		title: $('title').value.trim() || undefined,
 		author: $('author').value.trim() || undefined,
+		filename: $('filename').value.trim() || undefined,
 		individual: $('opt_individual').checked,
 		inline: $('opt_inline').checked,
 		kindle: kindleInput.checked,
@@ -1382,9 +1768,8 @@ form.addEventListener('submit', async ev => {
 	setStatus('Submitting…');
 	jobBox.classList.add('hidden');
 	$('log').textContent = '';
-	download.classList.add('hidden');
-	download.href = '#';
-	download.textContent = 'Download file';
+	downloads.classList.add('hidden');
+	downloads.innerHTML = '';
 	try {
 		const { job } = await api('/api/convert', 'POST', {
 			format: $('format').value,
@@ -1484,8 +1869,25 @@ textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, C
 
 .grid {
 	display: grid;
-	grid-template-columns: 1fr 1fr 1fr;
+	grid-template-columns: 1fr 1fr 1fr 1fr;
 	gap: 12px;
+}
+
+/* Keep the four fields' inputs aligned even when one label wraps. */
+.grid > div {
+	display: flex;
+	flex-direction: column;
+}
+
+.grid > div .lbl {
+	flex: 1;
+	margin-top: 0;
+}
+
+.downloads {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
 }
 
 .checks {
@@ -1567,6 +1969,12 @@ footer a { color: var(--muted); }
 	.wrap { margin-top: 20px; }
 }
 PERCOLLATE_UI_BELOW
+cat >/opt/percollate/public/favicon.svg <<'PERCOLLATE_UI_BELOW'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+	<rect width="64" height="64" rx="14" fill="#2563eb"/>
+	<path d="M25 47V17h9a10 10 0 0 1 0 20h-9" fill="none" stroke="#ffffff" stroke-width="6"/>
+</svg>
+PERCOLLATE_UI_BELOW
 msg_ok "Wrote Application Files"
 
 msg_info "Installing Percollate Dependencies"
@@ -1596,11 +2004,11 @@ cat >package.json <<NPM_MANIFEST
 }
 NPM_MANIFEST
 PUPPETEER_SKIP_DOWNLOAD=true $STD npm install --no-audit --no-fund
-# Make percollate's user-agent overridable via PERCOLLATE_USER_AGENT (set by
-# server.js): its hard-coded "percollate/<version>" UA is rejected with HTTP 403
-# by Cloudflare-protected sites such as itnext.io/Medium, yielding empty output.
-if grep -q 'let UA = `percollate/${pkg.version}`;' node_modules/percollate/index.js 2>/dev/null; then
-  sed -i 's#^let UA = `percollate/${pkg.version}`;#let UA = process.env.PERCOLLATE_USER_AGENT || `percollate/${pkg.version}`;#' node_modules/percollate/index.js
+# percollate imports node-fetch directly (line 9 of index.js); swap that single
+# import for our image-fetch.mjs wrapper, which sends browser headers and
+# retries CDN-blocked image fetches through Chromium.
+if grep -q "^import fetch from 'node-fetch';" node_modules/percollate/index.js 2>/dev/null; then
+  sed -i "s#^import fetch from 'node-fetch';#import fetch from '../../image-fetch.mjs';#" node_modules/percollate/index.js
 fi
 chown -R percollate:percollate /opt/percollate
 msg_ok "Installed Application"
@@ -1795,8 +2203,9 @@ function validUrl(raw) {
 function sanitizeOptions(o) {
 	const opt = { ...(o || {}) };
 	const names = new Set([
-		'title', 'author', 'individual', 'inline', 'kindle', 'toc', 'toc-level',
-		'hyphenate', 'cover', 'css', 'wait', 'amp', 'unsafe', 'debug', 'sandbox'
+		'title', 'author', 'filename', 'individual', 'inline', 'kindle', 'toc',
+		'toc-level', 'hyphenate', 'cover', 'css', 'wait', 'amp', 'unsafe',
+		'debug', 'sandbox'
 	]);
 	for (const k of Object.keys(opt)) {
 		if (!names.has(k)) delete opt[k];
@@ -1898,17 +2307,24 @@ function run(job) {
 			clearTimeout(timer);
 			job.finishedAt = Date.now();
 			if (result?.ok === true) {
-				// The worker renames the generated file after the article title
-				// (spaces become "-"); honour the name it reports.
-				const filename = path.basename(result.filename || outPath);
-				const stat = await fsp
-					.stat(path.join(OUTPUT_DIR, filename))
-					.catch(() => null);
-				job.output = {
-					filename,
-					bytes: stat?.size || 0,
-					url: `/api/jobs/${job.id}/download`
-				};
+				// The worker reports one or more final file names (individual
+				// mode produces one file per URL, renamed after article titles).
+				const names =
+					Array.isArray(result.filenames) && result.filenames.length
+						? result.filenames.map(n => path.basename(String(n)))
+						: [path.basename(result.filename || outPath)];
+				const files = [];
+				for (const n of names) {
+					const stat = await fsp
+						.stat(path.join(OUTPUT_DIR, n))
+						.catch(() => null);
+					files.push({
+						filename: n,
+						bytes: stat?.size || 0,
+						url: `/api/jobs/${job.id}/download/${encodeURIComponent(n)}`
+					});
+				}
+				job.output = { ...files[0], files };
 				job.state = 'done';
 				pushLog(job, 'Done.');
 			} else {
@@ -1964,7 +2380,13 @@ function handleStatic(req, res, pathname) {
 		stat => {
 			if (!stat.isFile()) return sendJSON(res, 404, { error: 'Not found' });
 			const type = MIME[path.extname(filePath)] || 'application/octet-stream';
-			res.writeHead(200, { 'Content-Type': type, 'X-Content-Type-Options': 'nosniff' });
+			res.writeHead(200, {
+				'Content-Type': type,
+				'X-Content-Type-Options': 'nosniff',
+				// No cache validators: no-store keeps the UI in sync after
+				// container updates (heuristic caching hid new UI elements).
+				'Cache-Control': 'no-store'
+			});
 			serveFile(res, filePath);
 		},
 		() => sendJSON(res, 404, { error: 'Not found' })
@@ -2035,7 +2457,7 @@ async function route(req, res) {
 			return sendJSON(res, 200, { job: jobJSON(job) });
 		}
 
-		const d = pathname.match(/^\/api\/jobs\/([0-9a-f]{12})\/download$/);
+		const d = pathname.match(/^\/api\/jobs\/([0-9a-f]{12})\/download(?:\/(.+))?$/);
 		if (d && req.method === 'GET') {
 			const job = jobs.get(d[1]);
 			if (!job) {
@@ -2044,13 +2466,22 @@ async function route(req, res) {
 			if (job.state !== 'done' || !job.output) {
 				return sendJSON(res, 409, { state: job.state, error: 'File not ready yet' });
 			}
-			const filePath = path.join(OUTPUT_DIR, job.output.filename);
+			let fname = path.basename(job.output.filename);
+			if (d[2]) {
+				// Multi-file (individual) jobs: the name must be one the job produced.
+				const available = (job.output.files || []).map(f => f.filename);
+				fname = path.basename(d[2]);
+				if (!available.includes(fname)) {
+					return sendJSON(res, 404, { error: 'No such output file' });
+				}
+			}
+			const filePath = path.join(OUTPUT_DIR, fname);
 			const stat = await fsp.stat(filePath).catch(() => null);
 			if (!stat) return sendJSON(res, 410, { error: 'Output file expired or missing' });
 			res.writeHead(200, {
 				'Content-Type': 'application/octet-stream',
 				'Content-Length': stat.size,
-				'Content-Disposition': `attachment; filename="${job.output.filename}"`,
+				'Content-Disposition': `attachment; filename="${fname}"`,
 				'Cache-Control': 'no-store'
 			});
 			serveFile(res, filePath);
@@ -2081,9 +2512,11 @@ setInterval(() => {
 	for (const job of jobs.values()) {
 		if (job.state !== 'done' && job.state !== 'error') continue;
 		if (now - job.finishedAt > CLEANUP_TTL_MINUTES * 60_000) {
-			const filePath = job.output ? path.join(OUTPUT_DIR, job.output.filename) : null;
+			const files = job.output?.files || (job.output ? [job.output] : []);
 			jobs.delete(job.id);
-			if (filePath) fsp.unlink(filePath).catch(() => {});
+			for (const f of files) {
+				fsp.unlink(path.join(OUTPUT_DIR, f.filename)).catch(() => {});
+			}
 		}
 	}
 }, 5 * 60_000).unref();
@@ -2507,21 +2940,37 @@ async function removeDirs(dirs) {
 }
 
 /*
- * E-ink / Kindle image optimization for EPUB output.
+ * EPUB image post-processing.
  *
- * percollate embeds images at their original size and in their original
- * colour, which is the main reason EPUBs get huge. Kindle Paperwhite (11th
- * gen) is 1236x1648 px; KOReader shows a tapped image in its own full-screen
- * view, so anything above that resolution is wasted. We shrink (never upscale),
- * drop colour, and re-encode as baseline grayscale JPEG, then repack the EPUB.
- * Images that would grow are left untouched; SVGs stay vectors.
+ * Why this exists: ebook readers like KOReader/crengine take an EPUB
+ * literally — every image must exist, be declared with its real MIME type,
+ * and be referenced with plain markup. percollate breaks all three when a
+ * site serves WebP bytes under .jpeg URLs, HTML block pages stored as
+ * "images", or Medium-style <picture srcset> blocks (crengine cannot
+ * evaluate srcset selection). Calibre forgives all of that, which makes
+ * these bugs invisible anywhere but the e-reader.
+ *
+ * The EPUB is therefore rebuilt DOM-first (no regex markup surgery):
+ *   1. Every image entry is sniffed with sharp — bytes, not file names.
+ *   2. XHTML is parsed with jsdom: <picture> blocks become a plain <img>
+ *      using the last usable variant (Medium puts WebP first, the JPEG
+ *      fallback last); <img> tags referencing missing/undecodable files
+ *      are removed.
+ *   3. Referenced images whose real format mismatches their name/type
+ *      (WebP-as-.jpeg, ".image" placeholders, SVG in crengine) are
+ *      re-encoded as baseline JPEG. Kindle mode additionally resizes
+ *      (never upscale) and grayscales for e-ink.
+ *   4. Unreferenced download variants are pruned, and the OPF manifest's
+ *      image items are REGENERATED from the final archive contents, so the
+ *      manifest can never disagree with the zip again.
  *
  * Tune with EPUB_IMAGE_MAX_WIDTH / EPUB_IMAGE_MAX_HEIGHT / EPUB_IMAGE_QUALITY.
  */
 const IMAGE_MAX_WIDTH = positiveInt(process.env.EPUB_IMAGE_MAX_WIDTH, 1200);
 const IMAGE_MAX_HEIGHT = positiveInt(process.env.EPUB_IMAGE_MAX_HEIGHT, 1600);
 const IMAGE_QUALITY = clamp(positiveInt(process.env.EPUB_IMAGE_QUALITY, 82), 1, 100);
-const RASTER_IMAGE_RE = /\.(?:jpe?g|png|gif|webp|bmp|tiff?|avif)$/i;
+const IMAGE_FILE_RE = /\.(?:jpe?g|png|gif|webp|bmp|tiff?|avif|svg|image)$/i;
+const XHTML_FILE_RE = /\.(?:xhtml|html)$/i;
 
 function positiveInt(value, fallback) {
 	const n = Number.parseInt(value, 10);
@@ -2532,17 +2981,72 @@ function clamp(n, min, max) {
 	return Math.min(max, Math.max(min, n));
 }
 
-function escapeRegExp(value) {
-	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const MIME_BY_EXT = {
+	jpg: 'image/jpeg',
+	jpeg: 'image/jpeg',
+	png: 'image/png',
+	gif: 'image/gif',
+	webp: 'image/webp',
+	svg: 'image/svg+xml'
+};
+
+/* Extension -> sharp metadata format name, for mismatch detection. */
+const FORMAT_BY_EXT = {
+	jpg: 'jpeg',
+	jpeg: 'jpeg',
+	png: 'png',
+	gif: 'gif',
+	webp: 'webp',
+	avif: 'avif',
+	svg: 'svg',
+	tif: 'tiff',
+	tiff: 'tiff'
+	// ".image" placeholders intentionally absent: format unknown by name
+};
+
+/*
+ * percollate's print stylesheet pins `html` to an absolute pt/px font size.
+ * KOReader/crengine honors embedded styles, so the reader's own font-size
+ * control then barely works — text stays tiny unless the user disables
+ * embedded styles per book. Replace that one declaration with relative 100%
+ * so reader zoom applies while all other book styling is preserved.
+ */
+function relaxFixedFontSize(text) {
+	return text.replace(
+		/\b(html\s*\{[^}]*?)font-size:\s*[\d.]+(?:pt|px)\s*;/,
+		'$1font-size: 100%;'
+	);
 }
 
-async function optimizeEpub(file) {
-	let sharp, JSZip;
+/* Re-encode image bytes as baseline JPEG; flattens alpha channels. */
+async function encodeJpeg(sharp, buffer, format, kindle) {
+	const pipeline = sharp(buffer, format === 'svg' ? { density: 300 } : undefined)
+		.rotate()
+		.flatten({ background: '#ffffff' });
+	if (kindle) {
+		pipeline
+			.resize({
+				width: IMAGE_MAX_WIDTH,
+				height: IMAGE_MAX_HEIGHT,
+				fit: 'inside',
+				withoutEnlargement: true
+			})
+			.greyscale()
+			.toColourspace('b-w');
+	}
+	return pipeline
+		.jpeg({ quality: kindle ? IMAGE_QUALITY : 92, progressive: false })
+		.toBuffer();
+}
+
+async function optimizeEpub(file, kindle) {
+	let sharp, JSZip, JSDOM;
 	try {
 		({ default: sharp } = await import('sharp'));
 		({ default: JSZip } = await import('jszip'));
+		({ JSDOM } = await import('jsdom'));
 	} catch (err) {
-		process.stderr.write(`Image optimization skipped (${err.message})\n`);
+		process.stderr.write(`Image processing skipped (${err.message})\n`);
 		return;
 	}
 
@@ -2550,57 +3054,217 @@ async function optimizeEpub(file) {
 	try {
 		zip = await JSZip.loadAsync(await fs.promises.readFile(file));
 	} catch (err) {
-		process.stderr.write(`Image optimization skipped (${err.message})\n`);
+		process.stderr.write(`Image processing skipped (${err.message})\n`);
 		return;
 	}
 
 	const names = Object.keys(zip.files);
-	const replacements = new Map();
-	let converted = 0;
+	const isImageEntry = name => !zip.files[name].dir && IMAGE_FILE_RE.test(name);
 
+	// 1. Sniff every image: bytes first, never file names.
+	const sniffed = new Map(); // name -> null | { format, buffer }
 	for (const name of names) {
-		const entry = zip.files[name];
-		if (entry.dir || !RASTER_IMAGE_RE.test(name)) continue;
-		const source = await entry.async('nodebuffer');
+		if (!isImageEntry(name)) continue;
+		const buffer = await zip.files[name].async('nodebuffer');
+		let format = null;
 		try {
-			const output = await sharp(source)
-				.rotate()
-				.resize({
-					width: IMAGE_MAX_WIDTH,
-					height: IMAGE_MAX_HEIGHT,
-					fit: 'inside',
-					withoutEnlargement: true
-				})
-				.flatten({ background: '#ffffff' })
-				.greyscale()
-				.toColourspace('b-w')
-				.jpeg({ quality: IMAGE_QUALITY, mozjpeg: true })
-				.toBuffer();
-			if (output.length >= source.length) continue;
-			replacements.set(name, {
-				name: name.replace(RASTER_IMAGE_RE, '.jpg'),
-				data: output
-			});
-			converted += 1;
+			format = (await sharp(buffer).metadata()).format;
 		} catch {
-			// Corrupt or unsupported image: keep what percollate fetched.
+			/* not an image at all: HTML block page, corrupt data, … */
+		}
+		sniffed.set(name, format ? { format, buffer } : null);
+	}
+
+	// 2. Normalize markup and find which images are actually referenced.
+	const docs = new Map(); // xhtml name -> parsed JSDOM
+	const referenced = new Set();
+	let picturesFixed = 0;
+	let refsRemoved = 0;
+	for (const name of names) {
+		if (zip.files[name].dir || !XHTML_FILE_RE.test(name)) continue;
+		const dom = new JSDOM(
+			(await zip.files[name].async('nodebuffer')).toString('utf8')
+		);
+		const doc = dom.window.document;
+		const basedir = path.posix.dirname(name);
+		const localState = v => {
+			if (/^[a-z][a-z0-9+.-]*:/i.test(v) || v.startsWith('#')) return null; // external/anchor
+			const target = path.posix.normalize(path.posix.join(basedir, v));
+			if (!sniffed.has(target)) return { target, ok: false };
+			return { target, ok: sniffed.get(target) !== null };
+		};
+
+		for (const picture of [...doc.querySelectorAll('picture')]) {
+			const candidates = [];
+			for (const el of picture.querySelectorAll(
+				'source[srcset], img[srcset], img[src]'
+			)) {
+				const raw = el.getAttribute('srcset') || el.getAttribute('src');
+				const entries = raw
+					.split(',')
+					.map(s => s.trim().split(/\s+/)[0])
+					.filter(Boolean);
+				if (entries.length) candidates.push(entries[entries.length - 1]);
+			}
+			let chosen = null;
+			for (let i = candidates.length - 1; i >= 0 && !chosen; i--) {
+				const state = localState(candidates[i]);
+				if (state && state.ok) chosen = candidates[i];
+			}
+			if (chosen) {
+				const img = doc.createElement('img');
+				img.setAttribute('src', chosen);
+				img.setAttribute('alt', '');
+				picture.replaceWith(img);
+			} else {
+				picture.remove();
+				refsRemoved++;
+			}
+			picturesFixed++;
+		}
+
+		for (const img of [...doc.querySelectorAll('img')]) {
+			img.removeAttribute('srcset'); // src is authoritative after normalization
+			const src = img.getAttribute('src');
+			if (!src) {
+				img.remove();
+				refsRemoved++;
+				continue;
+			}
+			const state = localState(src);
+			if (!state) continue; // external image URL: leave alone
+			if (!state.ok) {
+				img.remove();
+				refsRemoved++;
+				continue;
+			}
+			referenced.add(state.target);
+		}
+		docs.set(name, dom);
+	}
+
+	// 3. Convert referenced images whose bytes mismatch their name/type;
+	//    in Kindle mode also resize+grayscale (only when it wins size).
+	const rewrites = new Map(); // old zip name -> new zip name
+	const convertedData = new Map(); // new zip name -> bytes
+	let converted = 0;
+	for (const name of referenced) {
+		const info = sniffed.get(name);
+		if (!info) continue;
+		const { format, buffer } = info;
+		const ext = name.split('.').pop().toLowerCase();
+		const declaredFormat = FORMAT_BY_EXT[ext] || null;
+		const mismatch = declaredFormat !== format;
+		if (!kindle && !mismatch) continue;
+		const output = await encodeJpeg(sharp, buffer, format, kindle);
+		if (kindle && !mismatch && output.length >= buffer.length) continue;
+		const newName = name.replace(IMAGE_FILE_RE, '.jpg');
+		convertedData.set(newName, output);
+		rewrites.set(name, newName);
+		converted++;
+	}
+
+	// Apply renames to the markup.
+	for (const [name, dom] of docs) {
+		const basedir = path.posix.dirname(name);
+		for (const img of dom.window.document.querySelectorAll('img[src]')) {
+			const src = img.getAttribute('src');
+			if (/^[a-z][a-z0-9+.-]*:/i.test(src)) continue;
+			const target = path.posix.normalize(path.posix.join(basedir, src));
+			const renamed = rewrites.get(target);
+			if (!renamed) continue;
+			const oldBase = path.posix.basename(target);
+			if (!src.endsWith(oldBase)) continue;
+			img.setAttribute(
+				'src',
+				src.slice(0, src.length - oldBase.length) + path.posix.basename(renamed)
+			);
 		}
 	}
 
-	if (!converted) return;
-
-	/*
-	 * When a file changes extension the XHTML <img src> and the OPF manifest
-	 * entry must follow, otherwise readers lose the image (or get a MIME
-	 * mismatch). Build a basename map and rewrite both.
-	 */
-	const renames = new Map();
-	for (const [oldName, replacement] of replacements) {
-		const oldBase = path.posix.basename(oldName);
-		const newBase = path.posix.basename(replacement.name);
-		if (oldBase !== newBase) renames.set(oldBase, newBase);
+	// 4. Classify image entries; regenerate manifest items from the zip.
+	const dropped = new Set(); // undecodable originals
+	const pruned = new Set(); // downloaded but unreferenced variants
+	const finalImages = []; // zip names of kept images (post-rename)
+	for (const name of names) {
+		if (!isImageEntry(name)) continue;
+		if (path.posix.basename(name) === 'cover.png') {
+			finalImages.push(name);
+			continue;
+		}
+		if (sniffed.get(name) === null) dropped.add(name);
+		else if (!referenced.has(name)) pruned.add(name);
+		else finalImages.push(rewrites.get(name) || name);
 	}
 
+	const opfTexts = new Map(); // opf name -> regenerated text
+	for (const name of names) {
+		if (zip.files[name].dir || !/\.opf$/i.test(name)) continue;
+		const dom = new JSDOM(await zip.files[name].async('string'), {
+			contentType: 'text/xml'
+		});
+		const manifest = dom.window.document.querySelector('manifest');
+		if (!manifest) continue;
+		// percollate image items carry rr-* hrefs; drop them all…
+		for (const item of [...manifest.querySelectorAll('item')]) {
+			const href = item.getAttribute('href') || '';
+			const base = href.split('/').pop();
+			if (/^rr-/i.test(base) && IMAGE_FILE_RE.test(base)) item.remove();
+		}
+		// …and rebuild from the final archive contents (manifest = ground truth).
+		for (const finalName of finalImages) {
+			const base = path.posix.basename(finalName);
+			if (!/^rr-/i.test(base)) continue;
+			const ext = base.split('.').pop().toLowerCase();
+			const item = dom.window.document.createElement('item');
+			item.setAttribute('id', base.replace(/[^a-z0-9]/gi, ''));
+			item.setAttribute('href', base);
+			item.setAttribute('media-type', MIME_BY_EXT[ext] || 'image/jpeg');
+			manifest.appendChild(item);
+		}
+		opfTexts.set(
+			name,
+			'<?xml version="1.0" encoding="UTF-8"?>\n' + dom.serialize()
+		);
+	}
+
+	// Relax percollate's absolute pt/px root font size so reader zoom works.
+	const cssTexts = new Map();
+	let cssRelaxed = false;
+	for (const name of names) {
+		if (zip.files[name].dir || !/\.css$/i.test(name)) continue;
+		const text = (await zip.files[name].async('nodebuffer')).toString('utf8');
+		const relaxed = relaxFixedFontSize(text);
+		if (relaxed !== text) {
+			cssTexts.set(name, relaxed);
+			cssRelaxed = true;
+		}
+	}
+
+	const changed =
+		cssRelaxed ||
+		converted > 0 ||
+		picturesFixed > 0 ||
+		refsRemoved > 0 ||
+		dropped.size > 0 ||
+		pruned.size > 0;
+	const parts = [];
+	if (converted)
+		parts.push(
+			`converted ${converted} image(s)` +
+				(kindle
+					? ` for e-ink (max ${IMAGE_MAX_WIDTH}x${IMAGE_MAX_HEIGHT}, q${IMAGE_QUALITY})`
+					: ' (normalized formats)')
+		);
+	if (picturesFixed) parts.push(`normalized ${picturesFixed} picture block(s)`);
+	if (cssRelaxed) parts.push('made font sizing relative');
+	if (refsRemoved) parts.push(`removed ${refsRemoved} broken reference(s)`);
+	if (dropped.size) parts.push(`dropped ${dropped.size} undecodable image(s)`);
+	if (pruned.size) parts.push(`pruned ${pruned.size} unused variant(s)`);
+	process.stderr.write(`EPUB: ${parts.join(', ') || 'nothing to fix'}\n`);
+	if (!changed) return;
+
+	// Repack.
 	const out = new JSZip();
 	const mimetype = zip.files.mimetype
 		? await zip.files.mimetype.async('string')
@@ -2608,6 +3272,11 @@ async function optimizeEpub(file) {
 	// EPUB requires `mimetype` first and uncompressed.
 	out.file('mimetype', mimetype, { compression: 'STORE' });
 
+	const renamedSources = new Set(rewrites.keys());
+	const packOpts = stored =>
+		stored
+			? { compression: 'STORE' }
+			: { compression: 'DEFLATE', compressionOptions: { level: 9 } };
 	for (const name of names) {
 		const entry = zip.files[name];
 		if (name === 'mimetype') continue;
@@ -2615,44 +3284,29 @@ async function optimizeEpub(file) {
 			out.folder(name);
 			continue;
 		}
-
-		const replacement = replacements.get(name);
-		let data = replacement ? replacement.data : await entry.async('nodebuffer');
-		const target = replacement ? replacement.name : name;
-
-		if (/\.(?:xhtml|html|opf|ncx)$/i.test(target)) {
-			let text = data.toString('utf8');
-			for (const [oldBase, newBase] of renames) {
-				const escaped = escapeRegExp(oldBase);
-				// Manifest entries carry href + media-type on the same <item>.
-				text = text.replace(
-					new RegExp(`href="${escaped}"([^>]*?)media-type="[^"]*"`, 'g'),
-					`href="${newBase}"$1media-type="image/jpeg"`
-				);
-				// Remaining references (XHTML <img src>, …).
-				text = text.split(oldBase).join(newBase);
-			}
-			data = Buffer.from(text, 'utf8');
+		if (dropped.has(name) || pruned.has(name) || renamedSources.has(name)) continue;
+		if (docs.has(name)) {
+			out.file(name, docs.get(name).serialize(), packOpts(false));
+			continue;
 		}
-
-		// Images are already compressed; storing them saves CPU without size cost.
-		const stored = /\.(?:jpe?g|png|gif|webp|avif)$/i.test(target);
-		out.file(target, data, {
-			compression: stored ? 'STORE' : 'DEFLATE',
-			compressionOptions: { level: 9 }
-		});
+		if (opfTexts.has(name)) {
+			out.file(name, opfTexts.get(name), packOpts(false));
+			continue;
+		}
+		if (cssTexts.has(name)) {
+			out.file(name, cssTexts.get(name), packOpts(false));
+			continue;
+		}
+		out.file(name, await entry.async('nodebuffer'), packOpts(IMAGE_FILE_RE.test(name)));
+	}
+	for (const [name, data] of convertedData) {
+		out.file(name, data, packOpts(true));
 	}
 
-	await fs.promises.writeFile(
-		file,
-		await out.generateAsync({ type: 'nodebuffer' })
-	);
-	process.stderr.write(
-		`Optimized ${converted} image(s) for e-ink (max ${IMAGE_MAX_WIDTH}x${IMAGE_MAX_HEIGHT}, q${IMAGE_QUALITY})\n`
-	);
+	await fs.promises.writeFile(file, await out.generateAsync({ type: 'nodebuffer' }));
 }
 
-async function optimizeEpubOutputs(job) {
+async function optimizeEpubOutputs(job, kindle) {
 	const ext = path.extname(job.options.output);
 	const dir = path.dirname(job.options.output);
 	const base = path.basename(job.options.output, ext);
@@ -2668,10 +3322,10 @@ async function optimizeEpubOutputs(job) {
 	}
 	for (const file of files) {
 		try {
-			await optimizeEpub(file);
+			await optimizeEpub(file, kindle);
 		} catch (err) {
 			process.stderr.write(
-				`Image optimization failed for ${path.basename(file)}: ${err.message}\n`
+				`Image processing failed for ${path.basename(file)}: ${err.message}\n`
 			);
 		}
 	}
@@ -2715,7 +3369,7 @@ function renameOutput(job, result) {
 	const dir = path.dirname(job.options.output);
 	const jobBase = path.basename(job.options.output, ext);
 	const items = result?.items || [];
-	let filename = path.basename(job.options.output);
+	const fallback = [path.basename(job.options.output)];
 
 	if (job.options.individual) {
 		const prefix = `${jobBase}-`;
@@ -2728,23 +3382,23 @@ function renameOutput(job, result) {
 				fs.renameSync(path.join(dir, f), path.join(dir, target));
 				return target;
 			});
-		if (renamed.length) filename = renamed[0];
-		return filename;
+		return renamed.length ? renamed : fallback;
 	}
 
-	let base = slugifyTitle(job.options.title || items[0]?.title);
+	let base = slugifyTitle(job.options.filename || job.options.title || items[0]?.title);
 	if (!base) {
 		base = jobBase;
-	} else if (items.length > 1 && !job.options.title) {
+	} else if (items.length > 1 && !job.options.filename && !job.options.title) {
 		base += `-and-${items.length - 1}-more`;
 	}
 
 	const source = path.join(dir, path.basename(job.options.output));
 	if (fs.existsSync(source)) {
-		filename = uniqueName(dir, base, ext);
+		const filename = uniqueName(dir, base, ext);
 		fs.renameSync(source, path.join(dir, filename));
+		return [filename];
 	}
-	return filename;
+	return fallback;
 }
 
 process.stdin.setEncoding('utf8');
@@ -2780,16 +3434,32 @@ process.stdin.on('end', async () => {
 		}
 
 		const runOptions = { ...job.options };
+		// A custom file name doubles as the bundle title — otherwise multi-URL
+		// EPUBs get percollate's default "Untitled" in their metadata.
+		// (Single-URL jobs and --individual files keep their own article titles.)
+		if (
+			!runOptions.title &&
+			job.options.filename &&
+			job.urls.length > 1 &&
+			!job.options.individual
+		) {
+			runOptions.title = job.options.filename;
+		}
+		delete runOptions.filename; // our own key, not a percollate option
 		// percollate uses options.url[i] as the base URL when the input is a
 		// local file, so relative images/links still resolve to the article.
 		if (preferredUrls.some(Boolean)) runOptions.url = preferredUrls;
 
 		const result = await fn(urls, runOptions);
-		if (job.format === 'epub' && job.options.kindle !== false) await optimizeEpubOutputs(job);
-		const filename = renameOutput(job, result);
+		// EPUBs are always normalized (format mismatches, undecodable entries);
+		// the Kindle option additionally resizes and grayscales for e-ink.
+		if (job.format === 'epub') await optimizeEpubOutputs(job, job.options.kindle !== false);
+		const filenames = renameOutput(job, result);
 		await removeDirs(tempDirs);
-		process.stderr.write(`Saved as: ${filename}\n`);
-		process.stdout.write(`\n${JSON.stringify({ ok: true, filename })}\n`);
+		process.stderr.write(`Saved as: ${filenames.join(', ')}\n`);
+		process.stdout.write(
+			`\n${JSON.stringify({ ok: true, filename: filenames[0], filenames })}\n`
+		);
 		process.exit(0);
 	} catch (err) {
 		await removeDirs(tempDirs);
@@ -2799,6 +3469,109 @@ process.stdin.on('end', async () => {
 	}
 });
 PERCOLLATE_UI_BELOW
+cat >/opt/percollate/image-fetch.mjs <<'PERCOLLATE_UI_BELOW'
+/*
+ * fetch wrapper installed for percollate: _percollate_setup_package replaces
+ * percollate's `import fetch from 'node-fetch'` with this module (one line).
+ *
+ * Why: percollate talks to image CDNs like a plain HTTP client — its own
+ * "percollate/<version>" UA and Accept * / * get blocked or side-tracked by
+ * Cloudflare-fronted hosts (miro.medium.com & co.), which answer with WebP
+ * variants under ".jpeg" URLs or even HTML challenge pages stored as images.
+ *
+ * This wrapper:
+ *   - sends a browser User-Agent (percollate's default UA is replaced; an
+ *     explicit PERCOLLATE_USER_AGENT env override wins);
+ *   - adds a browser-style Accept header for image URLs;
+ *   - retries image URLs answered with text/html through Chromium, whose
+ *     TLS fingerprint and header set pass CDN bot checks.
+ * Whatever still fails to decode as an image is dropped by the EPUB builder.
+ */
+import fetch from 'node-fetch';
+import { Headers, Response } from 'node-fetch';
+
+const BROWSER_UA =
+	process.env.PERCOLLATE_USER_AGENT ||
+	'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36';
+const IMAGE_URL_RE = /\.(?:jpe?g|png|gif|webp|avif|bmp|tiff?|svg)(?:[?#].*)?$/i;
+const IMAGE_ACCEPT = 'image/avif,image/webp,image/png,image/svg+xml,image/*,*/*;q=0.8';
+
+/* First-bytes magic sniffing for image buffers. */
+function sniffImageMime(buf) {
+	const head = buf.toString('latin1', 0, 64);
+	if (head.startsWith('\xFF\xD8\xFF')) return 'image/jpeg';
+	if (head.startsWith('\x89PNG\r\n\x1A\n')) return 'image/png';
+	if (/^GIF8[79]a/.test(head)) return 'image/gif';
+	if (head.startsWith('RIFF') && head.slice(8, 12) === 'WEBP') return 'image/webp';
+	if (head.slice(4, 8) === 'ftyp') return 'image/avif'; // AVIF/HEIC family container
+	if (head.startsWith('BM')) return 'image/bmp';
+	if (/^(?:II\x2A\x00|MM\x00\x2A)/.test(head)) return 'image/tiff';
+	if (/^\s*(?:<\?xml[^>]*>\s*)?<svg/i.test(head)) return 'image/svg+xml';
+	return null;
+}
+
+let browser = null;
+async function browserInstance() {
+	if (!browser) {
+		const { default: puppeteer } = await import('puppeteer');
+		const args = ['--disable-dev-shm-usage'];
+		if (process.env.NO_SANDBOX === '1') {
+			args.push('--no-sandbox', '--disable-setuid-sandbox');
+		}
+		browser = await puppeteer.launch({
+			headless: true,
+			executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+			args
+		});
+		// workers exit right after a job; don't orphan Chromium
+		process.on('exit', () => browser && browser.process()?.kill());
+	}
+	return browser;
+}
+
+export default async function percollateFetch(input, init = {}) {
+	const url = typeof input === 'string' ? input : input.url;
+	const isImage = IMAGE_URL_RE.test(url || '');
+	const headers = new Headers(init.headers || undefined);
+	const ua = headers.get('user-agent') || '';
+	if (!ua || /^percollate\//i.test(ua)) headers.set('user-agent', BROWSER_UA);
+	if (isImage && !headers.has('accept')) headers.set('accept', IMAGE_ACCEPT);
+	const response = await fetch(url, { ...init, headers });
+	if (!isImage) return response;
+	const type = (response.headers.get('content-type') || '').toLowerCase();
+	if (type.startsWith('image/') || (response.ok && !type.startsWith('text/'))) {
+		return response;
+	}
+	// Blocked image fetch (e.g. Cloudflare challenge page): retry in Chromium.
+	process.stderr.write(
+		`Image fetch blocked (HTTP ${response.status}, ${type || 'no content-type'}), retrying in Chromium: ${url}\n`
+	);
+	try {
+		const page = await (await browserInstance()).newPage();
+		try {
+			const r = await page.goto(url, {
+				waitUntil: 'domcontentloaded',
+				timeout: 60_000
+			});
+			const body = r ? Buffer.from(await r.buffer()) : null;
+			const mime = body && sniffImageMime(body);
+			if (mime) {
+				process.stderr.write('Chromium retry succeeded\n');
+				return new Response(body, {
+					status: 200,
+					headers: { 'content-type': mime }
+				});
+			}
+		} finally {
+			await page.close();
+		}
+	} catch (err) {
+		process.stderr.write(`Chromium retry failed (${err.message}): ${url}\n`);
+	}
+	return response;
+}
+
+PERCOLLATE_UI_BELOW
 cat >/opt/percollate/public/index.html <<'PERCOLLATE_UI_BELOW'
 <!doctype html>
 <html lang="en">
@@ -2806,6 +3579,7 @@ cat >/opt/percollate/public/index.html <<'PERCOLLATE_UI_BELOW'
 	<meta charset="utf-8" />
 	<meta name="viewport" content="width=device-width, initial-scale=1" />
 	<title>percollate — web UI</title>
+	<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 	<link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -2838,6 +3612,10 @@ cat >/opt/percollate/public/index.html <<'PERCOLLATE_UI_BELOW'
 						<label class="lbl" for="author">Author <span class="hint">optional</span></label>
 						<input id="author" type="text" placeholder="Jane Doe" />
 					</div>
+					<div>
+						<label class="lbl" for="filename">File name <span class="hint">optional — multi-URL bundles also use it as the e-book title</span></label>
+						<input id="filename" type="text" placeholder="my-reading-list" />
+					</div>
 				</div>
 
 				<div class="checks">
@@ -2866,7 +3644,7 @@ cat >/opt/percollate/public/index.html <<'PERCOLLATE_UI_BELOW'
 				<span id="jobState" class="chip">queued</span>
 			</div>
 			<pre id="log" class="log"></pre>
-			<a id="download" class="btn hidden" href="#" download>Download file</a>
+			<div id="downloads" class="downloads hidden"></div>
 		</section>
 
 		<footer>
@@ -2882,7 +3660,7 @@ cat >/opt/percollate/public/app.js <<'PERCOLLATE_UI_BELOW'
 const $ = id => document.getElementById(id);
 const form = $('form');
 const jobBox = $('job');
-const download = $('download');
+const downloads = $('downloads');
 let pollTimer = null;
 
 const formatSelect = $('format');
@@ -2901,6 +3679,13 @@ function syncKindleOption() {
 
 formatSelect.addEventListener('change', syncKindleOption);
 syncKindleOption();
+
+/* A custom file name only applies to a single (merged) output file. */
+const individualInput = $('opt_individual');
+const filenameInput = $('filename');
+individualInput.addEventListener('change', () => {
+	filenameInput.disabled = individualInput.checked;
+});
 
 function setStatus(msg, isError = false) {
 	const el = $('status');
@@ -2959,13 +3744,21 @@ function renderJob(job) {
 	$('jobState').className = 'chip ' + job.state;
 	$('log').textContent = job.logs.slice(-200).join('\n');
 	if (job.state === 'done' && job.output) {
-		download.href = job.output.url;
-		download.textContent = `Download ${job.output.filename} (${fmtBytes(job.output.bytes)})`;
-		download.classList.remove('hidden');
+		downloads.innerHTML = '';
+		const files = job.output.files || [job.output];
+		for (const f of files) {
+			const a = document.createElement('a');
+			a.className = 'btn';
+			a.href = f.url;
+			a.download = f.filename;
+			a.textContent = `Download ${f.filename} (${fmtBytes(f.bytes)})`;
+			downloads.appendChild(a);
+		}
+		downloads.classList.remove('hidden');
 		setStatus(`Finished in ${fmtSec(job.finishedAt - job.startedAt)}`);
 		clearInterval(pollTimer);
 	} else if (job.state === 'error') {
-		download.classList.add('hidden');
+		downloads.classList.add('hidden');
 		setStatus(job.error || 'Conversion failed', true);
 		clearInterval(pollTimer);
 	}
@@ -3007,6 +3800,7 @@ form.addEventListener('submit', async ev => {
 	const options = {
 		title: $('title').value.trim() || undefined,
 		author: $('author').value.trim() || undefined,
+		filename: $('filename').value.trim() || undefined,
 		individual: $('opt_individual').checked,
 		inline: $('opt_inline').checked,
 		kindle: kindleInput.checked,
@@ -3019,9 +3813,8 @@ form.addEventListener('submit', async ev => {
 	setStatus('Submitting…');
 	jobBox.classList.add('hidden');
 	$('log').textContent = '';
-	download.classList.add('hidden');
-	download.href = '#';
-	download.textContent = 'Download file';
+	downloads.classList.add('hidden');
+	downloads.innerHTML = '';
 	try {
 		const { job } = await api('/api/convert', 'POST', {
 			format: $('format').value,
@@ -3121,8 +3914,25 @@ textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, C
 
 .grid {
 	display: grid;
-	grid-template-columns: 1fr 1fr 1fr;
+	grid-template-columns: 1fr 1fr 1fr 1fr;
 	gap: 12px;
+}
+
+/* Keep the four fields' inputs aligned even when one label wraps. */
+.grid > div {
+	display: flex;
+	flex-direction: column;
+}
+
+.grid > div .lbl {
+	flex: 1;
+	margin-top: 0;
+}
+
+.downloads {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
 }
 
 .checks {
@@ -3204,6 +4014,12 @@ footer a { color: var(--muted); }
 	.wrap { margin-top: 20px; }
 }
 PERCOLLATE_UI_BELOW
+cat >/opt/percollate/public/favicon.svg <<'PERCOLLATE_UI_BELOW'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+	<rect width="64" height="64" rx="14" fill="#2563eb"/>
+	<path d="M25 47V17h9a10 10 0 0 1 0 20h-9" fill="none" stroke="#ffffff" stroke-width="6"/>
+</svg>
+PERCOLLATE_UI_BELOW
 }
 
 function _percollate_setup_package() {
@@ -3233,11 +4049,11 @@ cat >package.json <<NPM_MANIFEST
 }
 NPM_MANIFEST
 PUPPETEER_SKIP_DOWNLOAD=true $STD npm install --no-audit --no-fund
-# Make percollate's user-agent overridable via PERCOLLATE_USER_AGENT (set by
-# server.js): its hard-coded "percollate/<version>" UA is rejected with HTTP 403
-# by Cloudflare-protected sites such as itnext.io/Medium, yielding empty output.
-if grep -q 'let UA = `percollate/${pkg.version}`;' node_modules/percollate/index.js 2>/dev/null; then
-  sed -i 's#^let UA = `percollate/${pkg.version}`;#let UA = process.env.PERCOLLATE_USER_AGENT || `percollate/${pkg.version}`;#' node_modules/percollate/index.js
+# percollate imports node-fetch directly (line 9 of index.js); swap that single
+# import for our image-fetch.mjs wrapper, which sends browser headers and
+# retries CDN-blocked image fetches through Chromium.
+if grep -q "^import fetch from 'node-fetch';" node_modules/percollate/index.js 2>/dev/null; then
+  sed -i "s#^import fetch from 'node-fetch';#import fetch from '../../image-fetch.mjs';#" node_modules/percollate/index.js
 fi
 }
 
