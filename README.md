@@ -1,6 +1,7 @@
 # percollate-proxmox
 
-<img width="733" height="710" alt="image" src="https://github.com/user-attachments/assets/87854f4b-f2f2-40cf-9113-fa08ff530ace" />
+<img width="749" height="747" alt="image" src="https://github.com/user-attachments/assets/b29e9f7d-74b7-4830-a06c-98946779bb7b" />
+
 
 [Percollate](https://github.com/danburzo/percollate) is a command-line tool
 that grabs web pages from (one or more) URLs and bundles them into a
