@@ -1,6 +1,7 @@
 # percollate-proxmox
 
-<img width="749" height="747" alt="image" src="https://github.com/user-attachments/assets/b29e9f7d-74b7-4830-a06c-98946779bb7b" />
+<img width="900" height="1097" alt="image" src="https://github.com/user-attachments/assets/78d9f655-4833-4e60-9fe0-71cb675eed1a" />
+
 
 
 [Percollate](https://github.com/danburzo/percollate) is a command-line tool
