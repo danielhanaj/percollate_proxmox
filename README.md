@@ -2,8 +2,6 @@
 
 <img width="900" height="1097" alt="image" src="https://github.com/user-attachments/assets/78d9f655-4833-4e60-9fe0-71cb675eed1a" />
 
-
-
 [Percollate](https://github.com/danburzo/percollate) is a command-line tool
 that grabs web pages from (one or more) URLs and bundles them into a
 well-formatted **EPUB, PDF, HTML, or Markdown** document. This repository adds a
@@ -54,6 +52,47 @@ To update later: open the container's console in the Proxmox GUI and run the
 same `bash -c "$(wget -qLO - ...)"` command with the **newest** `percollate.sh`
 — it shows the **Update** menu, which refreshes the embedded web-ui files,
 re-reads the latest percollate release, runs `npm install`, and restarts.
+
+## Frontend (Vue UI)
+
+The interface is built with **Vue 3 + Vite**, using plain JavaScript and custom CSS.
+It presents the same conversion workflow as before, with a modern card layout,
+responsive mobile/desktop view, visible conversion options, progress indication,
+collapsible log output, and per-file download links.
+
+Sources live in `ui/`, with an npm lockfile for reproducible tooling. After
+editing them, run:
+
+```sh
+bash build-ui.sh
+```
+
+That command (`build-ui.sh`):
+1. installs the locked frontend tooling with `npm ci`;
+2. compiles Vue SFCs into `ui-dist/app.js` (IIFE, production mode), `style.css`,
+   `index.html`, and favicon;
+3. embeds those files identically in both install/update branches of
+   `percollate.sh`, then packs the install fragment with gzip + Base64;
+4. regenerates `docker-dist/` and the downloadable standalone archive.
+
+The last packing step matters: the community-scripts engine invokes the
+`percollate-install.sh` fragment as a single `bash -c` argument, and the
+default Linux argv limit of 131,072 bytes would otherwise fail before the
+actual installation starts (as an exit-126 "cannot execute" error). The packed
+argument stays around **67 KB**, while the bootstrap inside the container
+expands it back to the full installer.
+
+The complete Vue bundle is approximately **74 KB (29 KB gzipped)**, including
+all UI code. The Node service has **no frontend runtime dependency** and no
+frontend CDN requests — Vue is bundled into static files served like before.
+Development-only Vite tooling is used at build time, not shipped as a server
+runtime dependency. A measured **390×844 Android** viewport has no horizontal
+overflow. The generation helper does not add any Vue packages to the
+application's production `node_modules`.
+
+**Important:** build with `build-ui.sh` after changing `App.vue`, components,
+CSS, or the Vite config — do not hand-edit the generated `ui-dist` assets or the
+embedded production copies.
 
 ## Docker (local / non-Proxmox deployment)
 
@@ -145,6 +184,13 @@ worker logs the reason and falls back to percollate's normal direct fetch.
 
 ## Robust image fetching
 
+At install/update time the installer also patches percollate's `singleImgToFigure()`
+enhancement: it no longer replaces whole section headings with an image-only
+`<figure>` when an `<h2>`/`<h3>` contains a decorative icon beside its text.
+Decorative heading icons with an empty `alt` attribute are removed (only when
+they appear inside an `h1`–`h6`), while meaningful images and normal standalone
+figures are preserved, so article heading names remain clean and readable.
+
 percollate talks to image CDNs like a plain HTTP client, and some hosts don't
 like that: `miro.medium.com` and other Cloudflare-fronted servers answer its
 default `percollate/<version>` user agent and `Accept: */*` either with a WebP
@@ -175,9 +221,16 @@ it, which hides these bugs) get valid output:
    over the file name (e.g. WebP bytes under `.jpeg`, percollate's extensionless
    `.image` placeholders, SVGs that crengine cannot render at all). Mismatches
    are re-encoded as baseline JPEG; valid JPEG/PNG/GIF files stay byte-identical.
-2. **Markup normalization** — `<picture>`/`<source srcset>` blocks (Medium
-   emits these) are rewritten as a plain `<img>` of the largest decodable
-   variant, because crengine does not evaluate srcset selection.
+   Referenced SVGs are always rasterized (even when the resulting JPEG is
+   larger) because KOReader's crengine cannot render standalone SVG resources;
+   they are capped at the e-reader bounds, in colour in normal mode and
+   grayscale in Kindle mode.
+2. **Markup normalization** — inline `<svg>` diagrams are rasterized into
+   ordinary EPUB image entries. If an extracted diagram lost its paint/styles
+   and would otherwise render as solid black shapes, an outline fallback keeps
+   its labels and structure readable. `<picture>`/`<source srcset>` blocks
+   (Medium emits these) are rewritten as a plain `<img>` of the largest
+   decodable variant, because crengine does not evaluate srcset selection.
 3. **Garbage removal** — bytes that are not images at all (e.g. HTML block
    pages) are dropped along with their referencing tags.
 4. **Pruning + manifest regen** — the srcset variants percollate downloads but
@@ -268,6 +321,11 @@ proxmox-lxc/
 │                         #   same Node-24 + Chromium stack (stage 2)
 ├── docker-compose.yml    # convenience wrapper; one service is the whole stack
 ├── build-docker-dist.sh  # regenerates docker-dist/ from percollate.sh
+├── build-ui.sh           # compiles Vue and synchronizes frontend artifacts
+├── scripts/
+│   └── embed-frontend.py # embeds compiled UI into both shell-script branches
+├── ui/                   # Vue 3 SFC source, Vite config and npm lockfile
+├── ui-dist/              # generated static production frontend
 ├── docker-dist/          # standalone Docker package (plain sources, own
 │                         #   Dockerfile + compose) — regenerated, never edited
 └── DOCKER.md             # Docker deployment & build-process documentation
